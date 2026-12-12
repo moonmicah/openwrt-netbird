@@ -6,8 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Netbird version (e.g. 0.50.3), leave blank for latest'
+        description: 'Netbird version (e.g. 0.85.1), leave blank for latest'
         required: false
+
+permissions:
+  contents: write
 
 jobs:
   check:
@@ -15,6 +18,8 @@ jobs:
     outputs:
       update: ${{ steps.set-update.outputs.update }}
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.set-update.outputs.commit }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,138 +32,358 @@ jobs:
 
       - name: Determine Version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          set -euo pipefail
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
           else
-            VERSION=$(curl -sL https://api.github.com/repos/netbirdio/netbird/releases/latest | jq -r .tag_name | sed 's/^v//')
+            VERSION=$(curl -fsSL --retry 5 --connect-timeout 20 \
+              https://api.github.com/repos/netbirdio/netbird/releases/latest \
+              | jq -er '.tag_name' \
+              | sed 's/^v//')
           fi
-          echo "PKG_VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid NetBird version: ${VERSION}"
+            exit 1
+          fi
+
+          echo "NetBird version: ${VERSION}"
+
+          echo "PKG_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Update Makefile
         run: |
-          PKG_HASH=$(curl -sL https://codeload.github.com/netbirdio/netbird/tar.gz/v${PKG_VERSION} | sha256sum | cut -d ' ' -f1)
-          sed -i "s/^PKG_VERSION.*/PKG_VERSION:=${PKG_VERSION}/" netbird/Makefile
-          sed -i "s/^PKG_HASH.*/PKG_HASH:=${PKG_HASH}/" netbird/Makefile
+          set -euo pipefail
+
+          SOURCE_FILE=$(mktemp)
+          trap 'rm -f "$SOURCE_FILE"' EXIT
+
+          # 下载 NetBird 源码
+          curl -fSL --retry 5 --connect-timeout 20 \
+            "https://codeload.github.com/netbirdio/netbird/tar.gz/v${PKG_VERSION}" \
+            -o "$SOURCE_FILE"
+
+          # 验证下载文件是否为有效压缩包
+          tar -tzf "$SOURCE_FILE" > /dev/null
+
+          # 计算源码 SHA256
+          PKG_HASH=$(sha256sum "$SOURCE_FILE" | cut -d ' ' -f1)
+
+          echo "NetBird version: ${PKG_VERSION}"
+          echo "NetBird SHA256: ${PKG_HASH}"
+
+          sed -i "s/^PKG_VERSION.*/PKG_VERSION:=${PKG_VERSION}/" \
+            netbird/Makefile
+
+          sed -i "s/^PKG_HASH.*/PKG_HASH:=${PKG_HASH}/" \
+            netbird/Makefile
 
       - name: Commit Update if Needed
         id: set-update
         run: |
-          git pull
-          if git status -s | grep -q netbird/Makefile; then
+          set -euo pipefail
+
+          if ! git diff --quiet -- netbird/Makefile; then
             git add netbird/Makefile
             git commit -m "Update netbird to ${PKG_VERSION} $(date +'%Y-%m-%d %H:%M:%S')"
             git push
-            echo "update=true" >> $GITHUB_ENV
-            echo "update=true" >> $GITHUB_OUTPUT
+
+            echo "update=true" >> "$GITHUB_ENV"
+            echo "update=true" >> "$GITHUB_OUTPUT"
           else
-            echo "update=false" >> $GITHUB_ENV
-            echo "update=false" >> $GITHUB_OUTPUT
+            echo "NetBird is already up to date"
+
+            echo "update=false" >> "$GITHUB_ENV"
+            echo "update=false" >> "$GITHUB_OUTPUT"
           fi
+
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build - ${{ matrix.target.arch }}
     needs: check
     if: needs.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+
     strategy:
       fail-fast: false
       matrix:
         target:
           - arch: "aarch64_generic"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/rockchip/armv8/openwrt-sdk-24.10.7-rockchip-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "arm_cortex-a9"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/bcm53xx/generic/openwrt-sdk-24.10.7-bcm53xx-generic_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst"
+
           - arch: "arm_cortex-a15"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/ipq806x/generic/openwrt-sdk-24.10.7-ipq806x-generic_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst"
+
           - arch: "aarch64_cortex-a53"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/bcm27xx/bcm2710/openwrt-sdk-24.10.7-bcm27xx-bcm2710_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "aarch64_cortex-a72"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/bcm27xx/bcm2711/openwrt-sdk-24.10.7-bcm27xx-bcm2711_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "arm_cortex-a7_neon-vfpv4"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/ipq40xx/generic/openwrt-sdk-24.10.7-ipq40xx-generic_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst"
+
           - arch: "x86_64"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/x86/64/openwrt-sdk-24.10.7-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "i386_pentium4"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/x86/generic/openwrt-sdk-24.10.7-x86-generic_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "mips_74kc"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/ath79/generic/openwrt-sdk-24.10.7-ath79-generic_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
           - arch: "mipsel_24kc"
             sdk: "https://downloads.openwrt.org/releases/24.10.7/targets/ramips/mt7621/openwrt-sdk-24.10.7-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+
     steps:
       - name: Checkout
-        uses: actions/checkout@main
-
-      - name: Checkout Pull latest changes to ensure correct Makefile version
-        run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-          git pull origin main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
 
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-          bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
-          git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
-          libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz \
-          mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools \
-          libpython3-dev qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
-          vim wget xmlto xxd zlib1g-dev python3-setuptools npm
+
+          sudo apt install -y \
+            ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache cmake \
+            cpio curl device-tree-compiler fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gperf haveged \
+            help2man intltool libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev \
+            libreadline-dev libssl-dev libtool lrzsz mkisofs \
+            msmtp nano ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pyelftools libpython3-dev \
+            qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget \
+            xmlto xxd zlib1g-dev python3-setuptools npm \
+            jq zstd
 
       - name: Install OpenWrt SDK
         run: |
-          wget ${{ matrix.target.sdk }} -O openwrt-sdk.tar.zst
+          set -euo pipefail
+
+          wget --tries=5 --timeout=30 \
+            "${{ matrix.target.sdk }}" \
+            -O openwrt-sdk.tar.zst
+
           tar -xf openwrt-sdk.tar.zst
           mv -f openwrt-sdk-* openwrt-sdk
 
-      - name: Build Package
+          rm -f openwrt-sdk.tar.zst
+
+      - name: Prepare OpenWrt Feeds
+        working-directory: openwrt-sdk
         run: |
-          set -e
+          set -euo pipefail
 
-          cd openwrt-sdk
+          # 复制 NetBird 软件包
           cp -rf ../netbird ./package/
-          echo "src-link netbird $(pwd)/package" >> feeds.conf.default
 
-          # Git 网络稳定性配置（防止 RPC failed / early EOF）
+          echo "src-link netbird $(pwd)/package" \
+            >> feeds.conf.default
+
+          # Git 网络配置
           git config --global http.postBuffer 524288000
           git config --global http.lowSpeedLimit 0
           git config --global http.lowSpeedTime 999999
 
-          # feeds update：浅克隆 + 自动重试
+          # 更新 OpenWrt feeds，失败自动重试
           for i in 1 2 3; do
-            echo "feeds update attempt $i"
-            GIT_TERMINAL_PROMPT=0 ./scripts/feeds update -a && break
+            echo "Feeds update attempt ${i}"
+
+            if GIT_TERMINAL_PROMPT=0 ./scripts/feeds update -a; then
+              break
+            fi
+
+            if [ "$i" -eq 3 ]; then
+              echo "::error::Failed to update OpenWrt feeds"
+              exit 1
+            fi
+
             sleep 10
           done
 
+      - name: Replace Golang Feed
+        working-directory: openwrt-sdk
+        run: |
+          set -euo pipefail
+
+          # 删除 OpenWrt 原有 Golang feed
+          rm -rf feeds/packages/lang/golang
+
+          # 使用第三方 Go 1.26.x 编译环境
+          for i in 1 2 3; do
+            echo "Golang clone attempt ${i}"
+
+            if git clone --depth=1 \
+              -b 26.x \
+              https://github.com/sbwml/packages_lang_golang \
+              feeds/packages/lang/golang; then
+              break
+            fi
+
+            rm -rf feeds/packages/lang/golang
+
+            if [ "$i" -eq 3 ]; then
+              echo "::error::Failed to clone Golang feed"
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "Golang feed commit:"
+          git -C feeds/packages/lang/golang rev-parse HEAD
+
+      - name: Verify and Fix Golang SHA256
+        working-directory: openwrt-sdk
+        run: |
+          set -euo pipefail
+
+          GO_MAKEFILE="feeds/packages/lang/golang/golang/Makefile"
+
+          if [ ! -f "$GO_MAKEFILE" ]; then
+            echo "::error::Golang Makefile not found"
+            exit 1
+          fi
+
+          # 自动读取 Go 版本号
+          GO_MAJOR_MINOR=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' \
+            "$GO_MAKEFILE" | tr -d '[:space:]')
+
+          GO_PATCH=$(sed -n 's/^GO_VERSION_PATCH:=//p' \
+            "$GO_MAKEFILE" | tr -d '[:space:]')
+
+          GO_VERSION="${GO_MAJOR_MINOR}${GO_PATCH:+.${GO_PATCH}}"
+
+          if [[ ! "$GO_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid Golang version: ${GO_VERSION}"
+            exit 1
+          fi
+
+          GO_SOURCE="go${GO_VERSION}.src.tar.gz"
+
+          echo "Golang version: ${GO_VERSION}"
+          echo "Golang source: ${GO_SOURCE}"
+
+          # 获取 Go 官方发布信息
+          GO_HASH=$(curl -fsSL --retry 5 --connect-timeout 20 \
+            'https://go.dev/dl/?mode=json&include=all' \
+            | jq -er --arg filename "$GO_SOURCE" \
+            '[.[].files[] |
+              select(.filename == $filename and .kind == "source") |
+              .sha256] |
+              unique |
+              if length == 1 then .[0]
+              else error("Go source hash not found or ambiguous")
+              end')
+
+          # 验证 SHA256 格式
+          if [[ ! "$GO_HASH" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Failed to obtain official Golang SHA256"
+            exit 1
+          fi
+
+          # 获取第三方仓库中的 SHA256
+          OLD_HASH=$(sed -n 's/^PKG_HASH:=//p' \
+            "$GO_MAKEFILE" | tr -d '[:space:]')
+
+          echo "Original Golang SHA256: ${OLD_HASH}"
+          echo "Official Golang SHA256: ${GO_HASH}"
+
+          # SHA256 不一致时自动修复
+          if [ "$OLD_HASH" != "$GO_HASH" ]; then
+            echo "::warning::Golang SHA256 mismatch, correcting it"
+
+            sed -i "s/^PKG_HASH:=.*/PKG_HASH:=${GO_HASH}/" \
+              "$GO_MAKEFILE"
+
+            rm -f "dl/${GO_SOURCE}"
+
+            echo "Golang SHA256 has been corrected"
+          else
+            echo "Golang SHA256 is correct"
+          fi
+
+          # 确认最终配置
+          grep -E \
+            '^(GO_VERSION_MAJOR_MINOR|GO_VERSION_PATCH|PKG_HASH):=' \
+            "$GO_MAKEFILE"
+
+          grep -Fxq "PKG_HASH:=${GO_HASH}" "$GO_MAKEFILE"
+
+      - name: Install OpenWrt Feeds
+        working-directory: openwrt-sdk
+        run: |
+          set -euo pipefail
+
+          # Golang feed 已经替换，重新生成 packages 索引
+          ./scripts/feeds update -i packages
+
+          # 安装 feeds
           ./scripts/feeds install -a
 
-          rm -rf ./feeds/packages/lang/golang
-          git clone https://github.com/sbwml/packages_lang_golang -b 26.x feeds/packages/lang/golang
+      - name: Build Package
+        working-directory: openwrt-sdk
+        run: |
+          set -euo pipefail
+
+          echo "Building NetBird for ${{ matrix.target.arch }}"
+
+          grep -E '^(PKG_VERSION|PKG_HASH):=' \
+            package/netbird/Makefile
 
           make defconfig
-          make package/netbird/compile V=s CONFIG_NETBIRD_COMPRESS_UPX=y
+
+          make package/netbird/compile \
+            V=s \
+            CONFIG_NETBIRD_COMPRESS_UPX=y
+
+          # 收集 IPK 编译产物
           mkdir -p packed
-          find bin/ -type f -name '*netbird*' -exec mv -t packed {} +
+
+          find bin/ -type f \
+            -name '*netbird*.ipk' \
+            -exec mv -t packed {} +
+
+          echo "Build output:"
+          ls -lh packed/
+
       - name: Upload to Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: netbird-${{ matrix.target.arch }}
           path: openwrt-sdk/packed/*.ipk
           if-no-files-found: error
+
   release:
     name: Publish Release
     needs: [check, build]
     if: needs.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
+
+      - name: List Release Files
+        run: |
+          find dist/ -type f -name '*.ipk' -exec ls -lh {} +
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -167,3 +392,4 @@ jobs:
         with:
           tag_name: v${{ needs.check.outputs.version }}
           files: dist/**/*.ipk
+          fail_on_unmatched_files: true
